@@ -19,6 +19,8 @@ The Supabase database foundation is in `supabase/migrations/0001_foundation.sql`
 - The outbox is not yet a cloud-sync implementation. The UI reports local/pending status accurately; server synchronization is planned for Phase 4.
 - The PWA service worker caches the application shell. Authenticated API responses are not placed in a shared runtime cache.
 
+Before cloud sync can save data, apply `supabase/migrations/0002_product_data.sql` in the Supabase project's SQL editor. The app pushes local outbox mutations and pulls confirmed user-owned cloud data on sign-in and reconnect.
+
 ## Deploy to Vercel
 
 Import the GitHub repository as a Vite project, set the two `VITE_` variables in the appropriate deployment environments, and deploy. Confirm the production URL and Supabase Auth redirect allowlist before inviting users.

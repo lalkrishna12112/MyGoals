@@ -10,7 +10,7 @@ export const LIFE_PILLARS = [
 
 export type LifePillar = (typeof LIFE_PILLARS)[number];
 export type TaskStatus = "pending" | "completed" | "skipped";
-export type TaskSource = "rule_engine" | "user_created";
+export type TaskSource = "rule_engine" | "user_created" | "ai_suggestion";
 export type TaskEventType = "completed" | "skipped";
 export type DayType = "workday" | "weekend";
 
@@ -83,7 +83,15 @@ export type PendingMutation = {
     | "milestone.upsert"
     | "habit.upsert"
     | "habit.log"
-    | "weekly_review.upsert";
+    | "weekly_review.upsert"
+    | "financial_entry.upsert"
+    | "financial_entry.delete"
+    | "asset.upsert"
+    | "asset.delete"
+    | "liability.upsert"
+    | "liability.delete"
+    | "life_pillar_log.upsert"
+    | "life_pillar_log.delete";
   payload: string;
   createdAt: string;
   status: "pending" | "failed" | "conflict";

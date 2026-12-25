@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Cloud, CloudOff, LoaderCircle, TriangleAlert } from "lucide-react";
 import { getSyncSummary, resolveSyncConflict, syncOutbox } from "./engine";
 import { useSyncStore } from "./store";
+import { pullCloudData } from "./cloudPull";
 
 export function SyncStatus({ userId }: { userId: string }) {
   const state = useSyncStore();
@@ -33,7 +34,10 @@ export function SyncStatus({ userId }: { userId: string }) {
       return;
     }
     void syncOutbox(userId)
-      .then(() => refresh())
+      .then(async () => {
+        await pullCloudData(userId);
+        await refresh();
+      })
       .catch((reason) => {
         setError(
           reason instanceof Error ? reason.message : "Could not synchronize.",
@@ -44,7 +48,10 @@ export function SyncStatus({ userId }: { userId: string }) {
   useEffect(() => {
     const online = () => {
       void syncOutbox(userId)
-        .then(() => refresh())
+        .then(async () => {
+          await pullCloudData(userId);
+          await refresh();
+        })
         .catch((reason) =>
           setError(
             reason instanceof Error ? reason.message : "Could not synchronize.",

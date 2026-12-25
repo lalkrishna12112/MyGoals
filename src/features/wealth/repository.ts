@@ -53,6 +53,15 @@ export async function addFinancialEntry(
     localDb.pendingMutations,
     async () => {
       await localDb.financialEntries.add(entry);
+      await localDb.pendingMutations.put({
+        idempotencyKey: `financial_entry.upsert:${entry.id}`,
+        userId,
+        entityId: entry.id,
+        type: "financial_entry.upsert",
+        payload: JSON.stringify(entry),
+        createdAt: timestamp,
+        status: "pending",
+      });
     },
   );
   return entry;
@@ -73,7 +82,23 @@ export async function addAsset(userId: string, input: unknown): Promise<Asset> {
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  await localDb.assets.add(asset);
+  await localDb.transaction(
+    "rw",
+    localDb.assets,
+    localDb.pendingMutations,
+    async () => {
+      await localDb.assets.add(asset);
+      await localDb.pendingMutations.put({
+        idempotencyKey: `asset.upsert:${asset.id}`,
+        userId,
+        entityId: asset.id,
+        type: "asset.upsert",
+        payload: JSON.stringify(asset),
+        createdAt: timestamp,
+        status: "pending",
+      });
+    },
+  );
   return asset;
 }
 
@@ -95,7 +120,23 @@ export async function addLiability(
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  await localDb.liabilities.add(liability);
+  await localDb.transaction(
+    "rw",
+    localDb.liabilities,
+    localDb.pendingMutations,
+    async () => {
+      await localDb.liabilities.add(liability);
+      await localDb.pendingMutations.put({
+        idempotencyKey: `liability.upsert:${liability.id}`,
+        userId,
+        entityId: liability.id,
+        type: "liability.upsert",
+        payload: JSON.stringify(liability),
+        createdAt: timestamp,
+        status: "pending",
+      });
+    },
+  );
   return liability;
 }
 
@@ -104,23 +145,51 @@ export async function deleteWealthRecord(
   kind: "entry" | "asset" | "liability",
   id: string,
 ): Promise<void> {
+  const timestamp = nowIso();
   if (kind === "entry") {
     const item = await localDb.financialEntries.get(id);
     if (!item || item.userId !== userId)
       throw new Error("This entry is unavailable.");
     await localDb.financialEntries.delete(id);
+    await localDb.pendingMutations.put({
+      idempotencyKey: `financial_entry.delete:${id}:${timestamp}`,
+      userId,
+      entityId: id,
+      type: "financial_entry.delete",
+      payload: JSON.stringify({ id, userId }),
+      createdAt: timestamp,
+      status: "pending",
+    });
   }
   if (kind === "asset") {
     const item = await localDb.assets.get(id);
     if (!item || item.userId !== userId)
       throw new Error("This asset is unavailable.");
     await localDb.assets.delete(id);
+    await localDb.pendingMutations.put({
+      idempotencyKey: `asset.delete:${id}:${timestamp}`,
+      userId,
+      entityId: id,
+      type: "asset.delete",
+      payload: JSON.stringify({ id, userId }),
+      createdAt: timestamp,
+      status: "pending",
+    });
   }
   if (kind === "liability") {
     const item = await localDb.liabilities.get(id);
     if (!item || item.userId !== userId)
       throw new Error("This liability is unavailable.");
     await localDb.liabilities.delete(id);
+    await localDb.pendingMutations.put({
+      idempotencyKey: `liability.delete:${id}:${timestamp}`,
+      userId,
+      entityId: id,
+      type: "liability.delete",
+      payload: JSON.stringify({ id, userId }),
+      createdAt: timestamp,
+      status: "pending",
+    });
   }
 }
 

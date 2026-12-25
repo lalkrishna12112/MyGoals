@@ -218,7 +218,8 @@ create table public.asset_valuations (
   currency char(3) not null default 'INR',
   valued_on date not null,
   created_at timestamptz not null default now(),
-  foreign key (asset_id, user_id) references public.assets(id, user_id) on update cascade on delete cascade
+  foreign key (asset_id, user_id) references public.assets(id, user_id) on update cascade on delete cascade,
+  unique (asset_id, valued_on)
 );
 
 create table public.liabilities (
@@ -242,7 +243,8 @@ create table public.liability_balances (
   currency char(3) not null default 'INR',
   valued_on date not null,
   created_at timestamptz not null default now(),
-  foreign key (liability_id, user_id) references public.liabilities(id, user_id) on update cascade on delete cascade
+  foreign key (liability_id, user_id) references public.liabilities(id, user_id) on update cascade on delete cascade,
+  unique (liability_id, valued_on)
 );
 
 create table public.net_worth_snapshots (

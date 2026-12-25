@@ -44,7 +44,23 @@ export async function createLifePillarLog(
     createdAt: timestamp,
     updatedAt: timestamp,
   };
-  await localDb.lifePillarLogs.add(log);
+  await localDb.transaction(
+    "rw",
+    localDb.lifePillarLogs,
+    localDb.pendingMutations,
+    async () => {
+      await localDb.lifePillarLogs.add(log);
+      await localDb.pendingMutations.put({
+        idempotencyKey: `life_pillar_log.upsert:${log.id}`,
+        userId,
+        entityId: log.id,
+        type: "life_pillar_log.upsert",
+        payload: JSON.stringify(log),
+        createdAt: timestamp,
+        status: "pending",
+      });
+    },
+  );
   return log;
 }
 
@@ -55,5 +71,22 @@ export async function deleteLifePillarLog(
   const log = await localDb.lifePillarLogs.get(id);
   if (!log || log.userId !== userId)
     throw new Error("This record is unavailable.");
-  await localDb.lifePillarLogs.delete(id);
+  await localDb.transaction(
+    "rw",
+    localDb.lifePillarLogs,
+    localDb.pendingMutations,
+    async () => {
+      await localDb.lifePillarLogs.delete(id);
+      const timestamp = new Date().toISOString();
+      await localDb.pendingMutations.put({
+        idempotencyKey: `life_pillar_log.delete:${id}:${timestamp}`,
+        userId,
+        entityId: id,
+        type: "life_pillar_log.delete",
+        payload: JSON.stringify({ id, userId }),
+        createdAt: timestamp,
+        status: "pending",
+      });
+    },
+  );
 }

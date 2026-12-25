@@ -106,6 +106,14 @@ This checklist follows the mobile-first responsive web/PWA specification. Work o
 - [x] Unit/repository tests cover planner, goals, progress, habits, sync state, and wealth calculations.
 - [ ] Real Android browser install, offline refresh, notification delivery, and production E2E/security tests require the deployed app and physical device.
 
+## Cloud sync follow-up (2026-12-25)
+
+- [x] Local mutations use an IndexedDB outbox and sync status UI.
+- [x] Signed-in sync pushes pending mutations and pulls confirmed profiles, pillars, goals, milestones, plans, tasks, habits, reviews, and wealth records.
+- [x] Wealth and life-pillar entries create pending outbox mutations.
+- [ ] Apply `supabase/migrations/0002_product_data.sql` to the remote project.
+- [ ] Verify RLS and cross-device sync with two real accounts.
+
 ## Known external gates
 
 - Apply `supabase/migrations/0002_product_data.sql` to the target project.
