@@ -25,12 +25,10 @@ export function SyncStatus({ userId }: { userId: string }) {
   useEffect(() => {
     void refresh();
     if (!navigator.onLine) {
-      useSyncStore
-        .getState()
-        .setSyncState({
-          phase: "offline",
-          message: "Offline changes are saved on this device.",
-        });
+      useSyncStore.getState().setSyncState({
+        phase: "offline",
+        message: "Offline changes are saved on this device.",
+      });
       return;
     }
     void syncOutbox(userId)
@@ -59,13 +57,11 @@ export function SyncStatus({ userId }: { userId: string }) {
         );
     };
     const offline = () =>
-      useSyncStore
-        .getState()
-        .setSyncState({
-          phase: "offline",
-          pending: state.pending,
-          message: "Offline changes are saved on this device.",
-        });
+      useSyncStore.getState().setSyncState({
+        phase: "offline",
+        pending: state.pending,
+        message: "Offline changes are saved on this device.",
+      });
     window.addEventListener("online", online);
     window.addEventListener("offline", offline);
     return () => {
