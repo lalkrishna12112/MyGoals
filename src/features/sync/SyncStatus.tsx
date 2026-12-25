@@ -23,6 +23,7 @@ export function SyncStatus({ userId }: { userId: string }) {
   }
 
   useEffect(() => {
+    let cancelled = false;
     void refresh();
     if (!navigator.onLine) {
       useSyncStore.getState().setSyncState({
@@ -31,23 +32,30 @@ export function SyncStatus({ userId }: { userId: string }) {
       });
       return;
     }
-    void syncOutbox(userId)
+    // Pull authoritative cloud data first (preserving any real unsynced local
+    // edits and discarding obsolete auto-seed pillar mutations) before pushing.
+    void pullCloudData(userId)
       .then(async () => {
-        await pullCloudData(userId);
-        await refresh();
+        if (cancelled) return;
+        await syncOutbox(userId);
+        if (!cancelled) await refresh();
       })
       .catch((reason) => {
-        setError(
-          reason instanceof Error ? reason.message : "Could not synchronize.",
-        );
+        if (!cancelled)
+          setError(
+            reason instanceof Error ? reason.message : "Could not synchronize.",
+          );
       });
+    return () => {
+      cancelled = true;
+    };
   }, [userId]);
 
   useEffect(() => {
     const online = () => {
-      void syncOutbox(userId)
+      void pullCloudData(userId)
         .then(async () => {
-          await pullCloudData(userId);
+          await syncOutbox(userId);
           await refresh();
         })
         .catch((reason) =>
@@ -59,7 +67,7 @@ export function SyncStatus({ userId }: { userId: string }) {
     const offline = () =>
       useSyncStore.getState().setSyncState({
         phase: "offline",
-        pending: state.pending,
+        pending: useSyncStore.getState().pending,
         message: "Offline changes are saved on this device.",
       });
     window.addEventListener("online", online);
@@ -68,7 +76,7 @@ export function SyncStatus({ userId }: { userId: string }) {
       window.removeEventListener("online", online);
       window.removeEventListener("offline", offline);
     };
-  }, [state.pending, userId]);
+  }, [userId]);
 
   async function resolve(
     idempotencyKey: string,

@@ -10,6 +10,7 @@ import type { GoalInput } from "./model";
 import {
   createGoal,
   createMilestone,
+  cacheCloudPillars,
   getGoalMissionCandidates,
   goalProgress,
   isMilestoneOverdue,
@@ -21,6 +22,7 @@ import {
 } from "./repository";
 
 const userId = "goal-user-1";
+const secondUserId = "goal-user-2";
 
 beforeEach(async () => {
   await Promise.all([
@@ -35,6 +37,8 @@ beforeEach(async () => {
     localDb.habits.where("userId").equals(userId).delete(),
     localDb.habitLogs.where("userId").equals(userId).delete(),
     localDb.weeklyReviews.where("userId").equals(userId).delete(),
+    localDb.pillars.where("userId").equals(secondUserId).delete(),
+    localDb.pendingMutations.where("userId").equals(secondUserId).delete(),
   ]);
 });
 
@@ -158,6 +162,174 @@ describe("goals and milestones", () => {
     ]);
     expect(first).toHaveLength(7);
     expect(second).toHaveLength(7);
-    expect(await localDb.pillars.where("userId").equals(userId).count()).toBe(7);
+    expect(second.map(({ id }) => id)).toEqual(first.map(({ id }) => id));
+    expect(await localDb.pillars.where("userId").equals(userId).count()).toBe(
+      7,
+    );
+    expect(
+      await localDb.pendingMutations
+        .where("userId")
+        .equals(userId)
+        .and(({ type }) => type === "pillar.upsert")
+        .count(),
+    ).toBe(7);
+    await listPillars(userId);
+    expect(
+      await localDb.pendingMutations
+        .where("userId")
+        .equals(userId)
+        .and(({ type }) => type === "pillar.upsert")
+        .count(),
+    ).toBe(7);
+  });
+
+  it("allows each user to have the same unique pillar slugs", async () => {
+    const firstUserPillars = await listPillars(userId);
+    const secondUserPillars = await listPillars(secondUserId);
+    expect(secondUserPillars.map(({ slug }) => slug)).toEqual(
+      firstUserPillars.map(({ slug }) => slug),
+    );
+    expect(
+      await localDb.pillars
+        .where("[userId+slug]")
+        .equals([userId, "wealth"])
+        .count(),
+    ).toBe(1);
+    expect(
+      await localDb.pillars
+        .where("[userId+slug]")
+        .equals([secondUserId, "wealth"])
+        .count(),
+    ).toBe(1);
+  });
+
+  it("keeps local references intact when cloud pillar IDs differ", async () => {
+    const [localPillar] = await listPillars(userId);
+    const goal = await createGoal(userId, goalInput(localPillar!.id));
+    await localDb.goals.update(goal.id, { pillarId: "cloud-pillar-id" });
+    await localDb.habits.put({
+      id: "legacy-cloud-habit",
+      userId,
+      pillarId: "cloud-pillar-id",
+      title: "Existing habit",
+      targetPerWeek: 3,
+      scheduledDays: [1, 3, 5],
+      active: true,
+      createdAt: goal.createdAt,
+      updatedAt: goal.updatedAt,
+    });
+    await localDb.pendingMutations.put({
+      idempotencyKey: "legacy-cloud-goal-reference",
+      userId,
+      entityId: goal.id,
+      type: "goal.upsert",
+      payload: JSON.stringify({ ...goal, pillarId: "cloud-pillar-id" }),
+      createdAt: goal.updatedAt,
+      status: "pending",
+    });
+
+    const cloudToLocal = await cacheCloudPillars(userId, [
+      { ...localPillar!, id: "cloud-pillar-id" },
+    ]);
+    expect(cloudToLocal.get("cloud-pillar-id")).toBe(localPillar!.id);
+    expect((await localDb.goals.get(goal.id))?.pillarId).toBe(localPillar!.id);
+    expect((await localDb.habits.get("legacy-cloud-habit"))?.pillarId).toBe(
+      localPillar!.id,
+    );
+    expect(
+      JSON.parse(
+        (await localDb.pendingMutations.get("legacy-cloud-goal-reference"))!
+          .payload,
+      ).pillarId,
+    ).toBe(localPillar!.id);
+  });
+
+  it("lets cloud pillars override auto-seed defaults and clears obsolete seed mutations", async () => {
+    const pillars = await listPillars(userId);
+    const travel = pillars.find(({ slug }) => slug === "travel")!;
+    expect(travel.enabled).toBe(true);
+    expect(
+      await localDb.pendingMutations.get(`pillar.seed:${userId}:travel`),
+    ).toBeDefined();
+
+    await cacheCloudPillars(userId, [
+      {
+        ...travel,
+        id: "cloud-travel-id",
+        enabled: false,
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const refreshed = await listPillars(userId);
+    expect(refreshed.find(({ slug }) => slug === "travel")?.enabled).toBe(
+      false,
+    );
+    expect(
+      await localDb.pendingMutations.get(`pillar.seed:${userId}:travel`),
+    ).toBeUndefined();
+  });
+
+  it("preserves newer unsynced local pillar edits during cloud pull", async () => {
+    const pillars = await listPillars(userId);
+    const travel = pillars.find(({ slug }) => slug === "travel")!;
+    await setPillarEnabled(userId, travel.id, false);
+
+    await cacheCloudPillars(userId, [
+      {
+        ...travel,
+        id: "cloud-travel-id",
+        enabled: true,
+        updatedAt: "2020-01-01T00:00:00.000Z",
+      },
+    ]);
+
+    const refreshed = await listPillars(userId);
+    expect(refreshed.find(({ slug }) => slug === "travel")?.enabled).toBe(
+      false,
+    );
+    const pendingEdits = await localDb.pendingMutations
+      .where("userId")
+      .equals(userId)
+      .and(
+        (m) =>
+          m.type === "pillar.upsert" &&
+          !m.idempotencyKey.startsWith(`pillar.seed:${userId}:`),
+      )
+      .count();
+    expect(pendingEdits).toBe(1);
+  });
+
+  it("deduplicates duplicate slugs within an incoming cloud pillar payload", async () => {
+    const map = await cacheCloudPillars(userId, [
+      {
+        id: "cloud-wealth-old",
+        userId,
+        slug: "wealth",
+        name: "Wealth",
+        sortOrder: 0,
+        enabled: true,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-01-01T00:00:00.000Z",
+      },
+      {
+        id: "cloud-wealth-new",
+        userId,
+        slug: "wealth",
+        name: "Wealth",
+        sortOrder: 0,
+        enabled: false,
+        createdAt: "2026-01-01T00:00:00.000Z",
+        updatedAt: "2026-06-01T00:00:00.000Z",
+      },
+    ]);
+    const rows = await localDb.pillars
+      .where("[userId+slug]")
+      .equals([userId, "wealth"])
+      .toArray();
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.enabled).toBe(false);
+    expect(map.get("cloud-wealth-old")).toBe(rows[0]?.id);
+    expect(map.get("cloud-wealth-new")).toBe(rows[0]?.id);
   });
 });

@@ -18,6 +18,7 @@ import type {
   PillarRecord,
   WeeklyReview,
 } from "../goals/model";
+import { cacheCloudPillars } from "../goals/repository";
 import { useSyncStore } from "./store";
 import type { Asset, FinancialEntry, Liability } from "../wealth/model";
 import type { LifePillarLog } from "../life-pillars/model";
@@ -180,6 +181,35 @@ async function syncPillar(userId: string, value: JsonRecord) {
         .insert(row)
         .select("id")
         .maybeSingle();
+      if (error?.code === "23505") {
+        // Another device created this (user_id, slug) concurrently.
+        const { data: existing, error: readError } = await supabase!
+          .from("life_pillars")
+          .select("id,updated_at,version")
+          .eq("user_id", userId)
+          .eq("slug", pillar.slug)
+          .maybeSingle();
+        if (readError) return { data: null, error: readError };
+        if (!existing) return { data: null, error };
+        const serverTime = Date.parse(existing.updated_at);
+        const clientTime = Date.parse(pillar.updatedAt);
+        if (
+          Number.isFinite(serverTime) &&
+          Number.isFinite(clientTime) &&
+          serverTime > clientTime
+        )
+          throw new SyncConflictError();
+        if (serverTime === clientTime)
+          return { data: { id: existing.id }, error: null };
+        const { data: updated, error: updateError } = await supabase!
+          .from("life_pillars")
+          .update({ ...row, id: existing.id, version: existing.version })
+          .eq("id", existing.id)
+          .eq("version", existing.version)
+          .select("id")
+          .maybeSingle();
+        return { data: updated, error: updateError };
+      }
       return { data, error };
     },
     async (version) => {
@@ -192,7 +222,7 @@ async function syncPillar(userId: string, value: JsonRecord) {
       if (!existing) return { data: null, error: null };
       const { data, error } = await supabase!
         .from("life_pillars")
-        .update({ ...row, version })
+        .update({ ...row, id: existing.id, version })
         .eq("id", existing.id)
         .eq("version", version)
         .select("id")
@@ -206,10 +236,11 @@ async function syncGoal(userId: string, value: JsonRecord) {
   const goal = value as unknown as Goal;
   if (goal.userId !== userId)
     throw new Error("The goal owner does not match the signed-in user.");
+  const cloudPillarId = await resolveCloudPillarId(userId, goal.pillarId);
   const row = {
     id: goal.id,
     user_id: userId,
-    pillar_id: goal.pillarId,
+    pillar_id: cloudPillarId,
     title: goal.title,
     description: goal.description,
     status: goal.status,
@@ -436,14 +467,34 @@ async function syncTask(
   }
 }
 
+async function resolveCloudPillarId(
+  userId: string,
+  localPillarId: string,
+): Promise<string> {
+  const localPillar = await localDb.pillars.get(localPillarId);
+  if (!localPillar || localPillar.userId !== userId)
+    throw new Error("The goal or habit references an unavailable life pillar.");
+  const { data, error } = await supabase!
+    .from("life_pillars")
+    .select("id")
+    .eq("user_id", userId)
+    .eq("slug", localPillar.slug)
+    .maybeSingle();
+  if (error) throw new Error(error.message);
+  if (!data)
+    throw new Error("The life pillar must sync before its goals or habits.");
+  return data.id;
+}
+
 async function syncHabit(userId: string, value: JsonRecord) {
   const habit = value as unknown as Habit;
   if (habit.userId !== userId)
     throw new Error("The habit owner does not match the signed-in user.");
+  const cloudPillarId = await resolveCloudPillarId(userId, habit.pillarId);
   const row = {
     id: habit.id,
     user_id: userId,
-    pillar_id: habit.pillarId,
+    pillar_id: cloudPillarId,
     title: habit.title,
     target_per_week: habit.targetPerWeek,
     scheduled_days: habit.scheduledDays,
@@ -918,17 +969,21 @@ export async function getSyncSummary(userId: string) {
   };
 }
 
-let activeSync: Promise<{
-  synced: number;
-  remaining: number;
-  conflicts: number;
-}> | null = null;
+const activeSyncs = new Map<
+  string,
+  Promise<{
+    synced: number;
+    remaining: number;
+    conflicts: number;
+  }>
+>();
 
 export async function syncOutbox(
   userId: string,
 ): Promise<{ synced: number; remaining: number; conflicts: number }> {
-  if (activeSync) return activeSync;
-  activeSync = (async () => {
+  const existing = activeSyncs.get(userId);
+  if (existing) return existing;
+  const run = (async () => {
     const setState = useSyncStore.getState().setSyncState;
     if (!supabase) throw new Error("Supabase is not configured.");
     if (typeof navigator !== "undefined" && !navigator.onLine) {
@@ -995,9 +1050,10 @@ export async function syncOutbox(
     });
     return { synced, remaining, conflicts: summary.conflicts };
   })().finally(() => {
-    activeSync = null;
+    if (activeSyncs.get(userId) === run) activeSyncs.delete(userId);
   });
-  return activeSync;
+  activeSyncs.set(userId, run);
+  return run;
 }
 
 async function localRecordForMutation(
@@ -1217,6 +1273,46 @@ export async function resolveSyncConflict(
   }
 
   if (cloud) {
+    if (mutation.type === "pillar.upsert") {
+      await cacheCloudPillars(userId, [
+        {
+          id: String(cloud.id),
+          userId,
+          slug: String(cloud.slug),
+          name: cloud.name as PillarRecord["name"],
+          sortOrder: Number(cloud.sort_order),
+          enabled: Boolean(cloud.enabled),
+          createdAt: String(cloud.created_at),
+          updatedAt: String(cloud.updated_at),
+        },
+      ]);
+      await localDb.pendingMutations.delete(idempotencyKey);
+      return;
+    }
+    const resolveLocalPillarId = async (cloudPillarId: string) => {
+      const direct = await localDb.pillars.get(cloudPillarId);
+      if (direct && direct.userId === userId) return direct.id;
+      const { data: cloudPillar } = await client
+        .from("life_pillars")
+        .select("*")
+        .eq("id", cloudPillarId)
+        .eq("user_id", userId)
+        .maybeSingle();
+      if (!cloudPillar) return cloudPillarId;
+      const idMap = await cacheCloudPillars(userId, [
+        {
+          id: cloudPillar.id,
+          userId,
+          slug: cloudPillar.slug,
+          name: cloudPillar.name as PillarRecord["name"],
+          sortOrder: cloudPillar.sort_order,
+          enabled: cloudPillar.enabled,
+          createdAt: cloudPillar.created_at,
+          updatedAt: cloudPillar.updated_at,
+        },
+      ]);
+      return idMap.get(cloudPillar.id) ?? cloudPillarId;
+    };
     let local: JsonRecord;
     if (mutation.type === "profile.update")
       local = {
@@ -1227,17 +1323,6 @@ export async function resolveSyncConflict(
         timezone: cloud.timezone,
         updatedAt: cloud.updated_at,
       };
-    else if (mutation.type === "pillar.upsert")
-      local = {
-        id: cloud.id,
-        userId,
-        slug: cloud.slug,
-        name: cloud.name,
-        sortOrder: cloud.sort_order,
-        enabled: cloud.enabled,
-        createdAt: cloud.created_at,
-        updatedAt: cloud.updated_at,
-      };
     else if (
       mutation.type === "goal.upsert" ||
       mutation.type === "goal.archive"
@@ -1245,7 +1330,7 @@ export async function resolveSyncConflict(
       local = {
         id: cloud.id,
         userId,
-        pillarId: cloud.pillar_id,
+        pillarId: await resolveLocalPillarId(String(cloud.pillar_id)),
         title: cloud.title,
         description: cloud.description,
         status: cloud.status,
@@ -1312,7 +1397,7 @@ export async function resolveSyncConflict(
       local = {
         id: cloud.id,
         userId,
-        pillarId: cloud.pillar_id,
+        pillarId: await resolveLocalPillarId(String(cloud.pillar_id)),
         title: cloud.title,
         targetPerWeek: cloud.target_per_week,
         scheduledDays: cloud.scheduled_days,
@@ -1378,274 +1463,3 @@ export async function resolveSyncConflict(
   await localDb.pendingMutations.delete(idempotencyKey);
 }
 
-async function pullCloudData(userId: string): Promise<void> {
-  if (!supabase) return;
-
-  const profileResult = await supabase
-    .from("profiles")
-    .select("*")
-    .eq("user_id", userId)
-    .maybeSingle();
-  if (profileResult.error) throw new Error(profileResult.error.message);
-  if (profileResult.data) {
-    const row = profileResult.data;
-    await localDb.plannerProfiles.put({
-      userId,
-      availableMinutesWorkday:
-        row.available_minutes_weekday ?? row.available_minutes,
-      availableMinutesWeekend: row.available_minutes_weekend,
-      developmentLevel: row.level as PlannerProfile["developmentLevel"],
-      timezone: row.timezone,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const pillarsResult = await supabase
-    .from("life_pillars")
-    .select("*")
-    .eq("user_id", userId);
-  if (pillarsResult.error) throw new Error(pillarsResult.error.message);
-  for (const row of pillarsResult.data ?? []) {
-    await localDb.pillars.put({
-      id: row.id,
-      userId,
-      slug: row.slug,
-      name: row.name as PillarRecord["name"],
-      sortOrder: row.sort_order,
-      enabled: row.enabled,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const goalsResult = await supabase
-    .from("goals")
-    .select("*")
-    .eq("user_id", userId);
-  if (goalsResult.error) throw new Error(goalsResult.error.message);
-  for (const row of goalsResult.data ?? []) {
-    await localDb.goals.put({
-      id: row.id,
-      userId,
-      pillarId: row.pillar_id,
-      title: row.title,
-      description: row.description,
-      status: row.status,
-      priority: row.priority,
-      targetDate: row.target_date,
-      targetValue: row.target_value,
-      progressValue: row.progress_value,
-      targetUnit: row.target_unit,
-      nextAction: row.next_action,
-      nextActionMinutes: row.next_action_minutes,
-      notes: row.notes,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const milestonesResult = await supabase
-    .from("milestones")
-    .select("*")
-    .eq("user_id", userId);
-  if (milestonesResult.error) throw new Error(milestonesResult.error.message);
-  for (const row of milestonesResult.data ?? []) {
-    await localDb.milestones.put({
-      id: row.id,
-      userId,
-      goalId: row.goal_id,
-      title: row.title,
-      description: row.description,
-      targetDate: row.target_date,
-      status: row.status,
-      completedAt: row.completed_at,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const plansResult = await supabase
-    .from("daily_plans")
-    .select("*")
-    .eq("user_id", userId);
-  if (plansResult.error) throw new Error(plansResult.error.message);
-  for (const row of plansResult.data ?? []) {
-    await localDb.dailyPlans.put({
-      id: row.id,
-      userId,
-      localDate: row.local_date,
-      timezone: row.timezone,
-      availableMinutes: row.available_minutes,
-      reflection: row.reflection,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const tasksResult = await supabase
-    .from("tasks")
-    .select("*")
-    .eq("user_id", userId);
-  if (tasksResult.error) throw new Error(tasksResult.error.message);
-  for (const row of tasksResult.data ?? []) {
-    await localDb.tasks.put({
-      id: row.id,
-      userId,
-      planId: row.plan_id,
-      goalId: row.goal_id,
-      milestoneId: row.milestone_id,
-      templateId: row.template_id,
-      title: row.title,
-      description: row.description,
-      pillar: row.pillar as DailyMission["pillar"],
-      estimatedMinutes: row.estimated_minutes,
-      difficulty: row.difficulty as DailyMission["difficulty"],
-      scheduledDate: row.scheduled_date,
-      status: row.status,
-      completedAt: row.completed_at,
-      source: row.source,
-      manuallyEdited: row.manually_edited,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const habitsResult = await supabase
-    .from("habits")
-    .select("*")
-    .eq("user_id", userId);
-  if (habitsResult.error) throw new Error(habitsResult.error.message);
-  for (const row of habitsResult.data ?? []) {
-    await localDb.habits.put({
-      id: row.id,
-      userId,
-      pillarId: row.pillar_id,
-      title: row.title,
-      targetPerWeek: row.target_per_week,
-      scheduledDays: row.scheduled_days,
-      active: row.active,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const habitLogsResult = await supabase
-    .from("habit_logs")
-    .select("*")
-    .eq("user_id", userId);
-  if (habitLogsResult.error) throw new Error(habitLogsResult.error.message);
-  for (const row of habitLogsResult.data ?? []) {
-    await localDb.habitLogs.put({
-      idempotencyKey: row.idempotency_key,
-      userId,
-      habitId: row.habit_id,
-      localDate: row.local_date,
-      completedAt: row.completed_at,
-      reflection: row.reflection,
-    });
-  }
-
-  const reviewsResult = await supabase
-    .from("weekly_reviews")
-    .select("*")
-    .eq("user_id", userId);
-  if (reviewsResult.error) throw new Error(reviewsResult.error.message);
-  for (const row of reviewsResult.data ?? []) {
-    await localDb.weeklyReviews.put({
-      id: row.id,
-      userId,
-      weekStart: row.week_start,
-      completionRate: row.completion_rate,
-      completedCount: row.completed_count,
-      eligibleCount: row.eligible_count,
-      missedCount: row.missed_count,
-      mostConsistentPillar:
-        row.most_consistent_pillar as WeeklyReview["mostConsistentPillar"],
-      leastActivePillar:
-        row.least_active_pillar as WeeklyReview["leastActivePillar"],
-      goalsMoved: row.goals_moved,
-      obstacles: row.obstacles,
-      recommendations:
-        row.recommendations as unknown as WeeklyReview["recommendations"],
-      nextWeekFocus: row.next_week_focus,
-      generatedAt: row.generated_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const entriesResult = await supabase
-    .from("financial_entries")
-    .select("*")
-    .eq("user_id", userId);
-  if (entriesResult.error) throw new Error(entriesResult.error.message);
-  for (const row of entriesResult.data ?? []) {
-    await localDb.financialEntries.put({
-      id: row.id,
-      userId,
-      entryType: row.entry_type,
-      amount: Number(row.amount),
-      currency: row.currency,
-      category: row.category,
-      description: row.description,
-      occurredOn: row.occurred_on,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const assetsResult = await supabase
-    .from("assets")
-    .select("*, asset_valuations(value, valued_on, currency)")
-    .eq("user_id", userId);
-  if (assetsResult.error) throw new Error(assetsResult.error.message);
-  for (const row of assetsResult.data ?? []) {
-    const valuations = (row.asset_valuations ?? []) as unknown as Array<{
-      value: number;
-      valued_on: string;
-      currency: string;
-    }>;
-    const latest = valuations.sort((a, b) =>
-      b.valued_on.localeCompare(a.valued_on),
-    )[0];
-    await localDb.assets.put({
-      id: row.id,
-      userId,
-      name: row.name,
-      assetType: row.asset_type,
-      currency: latest?.currency ?? row.currency,
-      notes: row.notes,
-      currentValue: latest ? Number(latest.value) : 0,
-      valuedOn: latest?.valued_on ?? null,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-
-  const liabilitiesResult = await supabase
-    .from("liabilities")
-    .select("*, liability_balances(balance, valued_on, currency)")
-    .eq("user_id", userId);
-  if (liabilitiesResult.error) throw new Error(liabilitiesResult.error.message);
-  for (const row of liabilitiesResult.data ?? []) {
-    const balances = (row.liability_balances ?? []) as unknown as Array<{
-      balance: number;
-      valued_on: string;
-      currency: string;
-    }>;
-    const latest = balances.sort((a, b) =>
-      b.valued_on.localeCompare(a.valued_on),
-    )[0];
-    await localDb.liabilities.put({
-      id: row.id,
-      userId,
-      name: row.name,
-      liabilityType: row.liability_type,
-      currency: latest?.currency ?? row.currency,
-      notes: row.notes,
-      currentBalance: latest ? Number(latest.balance) : 0,
-      valuedOn: latest?.valued_on ?? null,
-      createdAt: row.created_at,
-      updatedAt: row.updated_at,
-    });
-  }
-}
