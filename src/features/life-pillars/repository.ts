@@ -1,0 +1,59 @@
+import { z } from "zod";
+import { localDb } from "../daily-planner/database";
+import type { LifePillarLog, LifePillarLogType } from "./model";
+
+export const LifePillarLogSchema = z.object({
+  title: z.string().trim().min(2).max(120),
+  details: z.string().trim().max(1000).default(""),
+  occurredOn: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
+  minutes: z.number().int().min(1).max(600).nullable(),
+  targetAmount: z.number().finite().min(0).nullable(),
+  confidence: z.number().int().min(1).max(5).nullable(),
+  status: z.string().trim().max(40).default("active"),
+});
+
+const makeId = () =>
+  globalThis.crypto?.randomUUID?.() ??
+  `pillar-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+
+export async function listLifePillarLogs(
+  userId: string,
+  type: LifePillarLogType,
+): Promise<LifePillarLog[]> {
+  return localDb.lifePillarLogs
+    .where("[userId+type]")
+    .equals([userId, type])
+    .toArray()
+    .then((items) =>
+      items.sort((a, b) => b.occurredOn.localeCompare(a.occurredOn)),
+    );
+}
+
+export async function createLifePillarLog(
+  userId: string,
+  type: LifePillarLogType,
+  input: unknown,
+): Promise<LifePillarLog> {
+  const data = LifePillarLogSchema.parse(input);
+  const timestamp = new Date().toISOString();
+  const log: LifePillarLog = {
+    id: makeId(),
+    userId,
+    type,
+    ...data,
+    createdAt: timestamp,
+    updatedAt: timestamp,
+  };
+  await localDb.lifePillarLogs.add(log);
+  return log;
+}
+
+export async function deleteLifePillarLog(
+  userId: string,
+  id: string,
+): Promise<void> {
+  const log = await localDb.lifePillarLogs.get(id);
+  if (!log || log.userId !== userId)
+    throw new Error("This record is unavailable.");
+  await localDb.lifePillarLogs.delete(id);
+}
