@@ -31,15 +31,25 @@ export async function pullCloudData(userId: string): Promise<void> {
     .select("*")
     .eq("user_id", userId);
   if (pillars.error) throw new Error(pillars.error.message);
+  const cloudPillarIdToLocalId = new Map<string, string>();
   for (const row of pillars.data ?? []) {
+    const matches = await localDb.pillars
+      .where("[userId+slug]")
+      .equals([userId, row.slug])
+      .toArray();
+    const canonicalId = matches[0]?.id ?? row.id;
+    for (const duplicate of matches) {
+      if (duplicate.id !== canonicalId) await localDb.pillars.delete(duplicate.id);
+    }
+    cloudPillarIdToLocalId.set(row.id, canonicalId);
     await localDb.pillars.put({
-      id: row.id,
+      id: canonicalId,
       userId,
       slug: row.slug,
       name: row.name as PillarRecord["name"],
       sortOrder: row.sort_order,
       enabled: row.enabled,
-      createdAt: row.created_at,
+      createdAt: matches[0]?.createdAt ?? row.created_at,
       updatedAt: row.updated_at,
     });
   }
@@ -50,7 +60,7 @@ export async function pullCloudData(userId: string): Promise<void> {
     await localDb.goals.put({
       id: row.id,
       userId,
-      pillarId: row.pillar_id,
+      pillarId: cloudPillarIdToLocalId.get(row.pillar_id) ?? row.pillar_id,
       title: row.title,
       description: row.description,
       status: row.status,

@@ -49,7 +49,15 @@ export async function listPillars(userId: string): Promise<PillarRecord[]> {
         .where("userId")
         .equals(userId)
         .toArray();
-      const bySlug = new Map(existing.map((pillar) => [pillar.slug, pillar]));
+      const bySlug = new Map<string, PillarRecord>();
+      for (const pillar of existing) {
+        const canonical = bySlug.get(pillar.slug);
+        if (!canonical) {
+          bySlug.set(pillar.slug, pillar);
+        } else {
+          await localDb.pillars.delete(pillar.id);
+        }
+      }
       const timestamp = nowIso();
       for (const [sortOrder, name] of LIFE_PILLARS.entries()) {
         const slug = slugFor(name);
@@ -64,7 +72,7 @@ export async function listPillars(userId: string): Promise<PillarRecord[]> {
           createdAt: timestamp,
           updatedAt: timestamp,
         };
-        await localDb.pillars.add(pillar);
+        await localDb.pillars.put(pillar);
         await queue(userId, "pillar.upsert", pillar.id, pillar);
         bySlug.set(slug, pillar);
       }

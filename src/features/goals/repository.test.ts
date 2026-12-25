@@ -150,4 +150,14 @@ describe("goals and milestones", () => {
     expect((await localDb.tasks.get(task.id))?.status).toBe("completed");
     expect((await getGoalMissionCandidates(userId))[0]?.goalId).toBe(goal.id);
   });
+
+  it("seeds pillars safely when several calls happen concurrently", async () => {
+    const [first, second] = await Promise.all([
+      listPillars(userId),
+      listPillars(userId),
+    ]);
+    expect(first).toHaveLength(7);
+    expect(second).toHaveLength(7);
+    expect(await localDb.pillars.where("userId").equals(userId).count()).toBe(7);
+  });
 });
